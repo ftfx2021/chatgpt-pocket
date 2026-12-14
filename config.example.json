@@ -3,5 +3,6 @@
   "host": "127.0.0.1",
   "password": "change-me",
   "publicUrl": "",
+  "codexWsUrl": "",
   "authSecret": ""
 }

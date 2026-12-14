@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import WebSocket from 'ws';
 import { createHmac, randomBytes } from 'crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'fs';
 import { execFileSync, spawn } from 'child_process';
@@ -32,6 +33,7 @@ const HOST = String(process.env.CODEX_POCKET_HOST || userConfig.host || '127.0.0
 const PORT = Number(process.env.CODEX_POCKET_PORT || userConfig.port || 3564);
 const AUTH_PASSWORD = String(process.env.CODEX_POCKET_PASSWORD || userConfig.password || 'codex');
 const PUBLIC_URL = String(process.env.CODEX_POCKET_PUBLIC_URL || userConfig.publicUrl || '');
+const CODEX_WS_URL = String(process.env.CODEX_APP_SERVER_WS || userConfig.codexWsUrl || '').trim();
 
 if (!userConfig.authSecret) {
   userConfig.authSecret = randomBytes(32).toString('hex');
@@ -81,15 +83,92 @@ let currentPermPreset = 'Auto';
 class CodexAppServerClient {
   constructor() {
     this.proc = null;
+    this.ws = null;
     this.ready = false;
     this.nextId = 1;
     this.pending = new Map();
     this.starting = null;
+    this.reconnectTimer = null;
     this.start();
+  }
+
+  scheduleReconnect() {
+    if (this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.start();
+    }, 2000);
+  }
+
+  rejectAllPending(reason) {
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new Error(reason));
+    }
+    this.pending.clear();
   }
 
   start() {
     if (this.starting) return this.starting;
+    if (CODEX_WS_URL) {
+      this.starting = new Promise(resolveReady => {
+        let settled = false;
+        const finish = ok => {
+          if (settled) return;
+          settled = true;
+          this.starting = null;
+          resolveReady(ok);
+        };
+        try {
+          const ws = new WebSocket(CODEX_WS_URL);
+          this.ws = ws;
+          this.ready = false;
+          loadedThreads.clear();
+
+          ws.on('message', raw => {
+            const str = String(raw || '');
+            for (const line of str.split('\n')) {
+              if (line.trim()) this.handleLine(line);
+            }
+          });
+
+          ws.on('open', () => {
+            this.rpcRaw('initialize', {
+              clientInfo: { name: 'codex-pocket', version: '0.1.0' },
+              capabilities: {}
+            }, 8000).then(() => {
+              this.notify('initialized', {});
+              this.ready = true;
+              finish(true);
+            }).catch(() => {
+              this.ready = false;
+              try { ws.close(); } catch {}
+              finish(false);
+            });
+          });
+
+          ws.on('close', () => {
+            if (this.ws === ws) this.ws = null;
+            this.ready = false;
+            this.rejectAllPending('Codex app-server WebSocket disconnected');
+            finish(false);
+            this.scheduleReconnect();
+          });
+
+          ws.on('error', () => {
+            this.ready = false;
+            finish(false);
+            this.scheduleReconnect();
+          });
+        } catch {
+          this.ready = false;
+          finish(false);
+          this.scheduleReconnect();
+        }
+      });
+      return this.starting;
+    }
+
     this.starting = new Promise(resolveReady => {
       try {
         const env = process.platform === 'win32'
@@ -113,12 +192,8 @@ class CodexAppServerClient {
           this.ready = false;
           this.proc = null;
           this.starting = null;
-          for (const { reject, timer } of this.pending.values()) {
-            clearTimeout(timer);
-            reject(new Error('Codex app-server disconnected'));
-          }
-          this.pending.clear();
-          setTimeout(() => this.start(), 2000);
+          this.rejectAllPending('Codex app-server disconnected');
+          this.scheduleReconnect();
         });
 
         this.rpcRaw('initialize', {
@@ -144,6 +219,11 @@ class CodexAppServerClient {
   }
 
   write(obj) {
+    if (CODEX_WS_URL) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) throw new Error('Codex 共享 app-server (WebSocket) 未就绪');
+      this.ws.send(JSON.stringify(obj));
+      return;
+    }
     if (!this.proc?.stdin?.writable) throw new Error('Codex app-server 未就绪');
     this.proc.stdin.write(JSON.stringify(obj) + '\n');
   }
@@ -1301,5 +1381,5 @@ app.use((err, req, res, next) => {
 });
 
 http.createServer(app).listen(PORT, HOST, () => {
-  console.log(`🚀 Codex Pocket running on ${HOST}:${PORT} (binary: ${CODEX_BIN})`);
+  console.log(`🚀 Codex Pocket running on ${HOST}:${PORT} (${CODEX_WS_URL ? `ws: ${CODEX_WS_URL}` : `binary: ${CODEX_BIN}`})`);
 });
