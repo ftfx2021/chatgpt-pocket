@@ -1,7 +1,7 @@
 import express from 'express';
 import http from 'http';
 import { createHmac, randomBytes } from 'crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'fs';
 import { execFileSync, spawn } from 'child_process';
 import readline from 'readline';
 import os from 'os';
@@ -38,7 +38,7 @@ if (!userConfig.authSecret) {
   try { writeFileSync(configPath, JSON.stringify(userConfig, null, 2)); } catch {}
 }
 const AUTH_SECRET = String(userConfig.authSecret);
-const COOKIE_NAME = 'codex_pocket_auth';
+const COOKIE_NAME = String(process.env.CODEX_POCKET_COOKIE || userConfig.cookieName || 'codex_pocket_auth');
 
 function signToken(ts) {
   const sig = createHmac('sha256', AUTH_SECRET).update(String(ts)).digest('hex');
@@ -92,8 +92,15 @@ class CodexAppServerClient {
     if (this.starting) return this.starting;
     this.starting = new Promise(resolveReady => {
       try {
-        const env = { ...process.env, PATH: `${dirname(CODEX_BIN)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}` };
-        const proc = spawn(CODEX_BIN, ['app-server', '--listen', 'stdio://'], { stdio: ['pipe', 'pipe', 'pipe'], env });
+        const env = process.platform === 'win32'
+          ? { ...process.env }
+          : { ...process.env, PATH: `${dirname(CODEX_BIN)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}` };
+        const proc = spawn(CODEX_BIN, ['app-server', '--listen', 'stdio://'], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env,
+          shell: process.platform === 'win32',
+          windowsHide: true
+        });
         this.proc = proc;
         this.ready = false;
         loadedThreads.clear();
@@ -331,6 +338,7 @@ function parseRolloutFile(filePath, threadId) {
       const raw = readFileSync(filePath, 'utf-8');
       const lines = raw.split('\n');
       let openTaskTs = 0;
+      let lastEventTs = 0;
       const pendingCalls = new Map();
 
       for (const line of lines) {
@@ -339,6 +347,7 @@ function parseRolloutFile(filePath, threadId) {
         try { row = JSON.parse(line); } catch { continue; }
         const p = row.payload || {};
         const ts = row.timestamp ? Date.parse(row.timestamp) : 0;
+        if (ts > lastEventTs) lastEventTs = ts;
 
         if (row.type === 'event_msg') {
           if (p.type === 'task_started') {
@@ -386,7 +395,9 @@ function parseRolloutFile(filePath, threadId) {
         }
       }
 
-      if (openTaskTs > 0 && Date.now() - openTaskTs < 15 * 60 * 1000) {
+      const fileMtime = statSync(filePath).mtimeMs;
+      const lastActiveTs = Math.max(openTaskTs, lastEventTs, fileMtime);
+      if (openTaskTs > 0 && Date.now() - lastActiveTs < 10 * 60 * 1000) {
         isRunningFromLog = true;
       }
     } catch {}
@@ -406,22 +417,70 @@ function parseRolloutFile(filePath, threadId) {
   return { messages, isRunningFromLog, lastModel, lastEffort, tokenUsage };
 }
 
+const rolloutRunningCache = new Map(); // filePath -> { mtimeMs, size, open }
+
 function quickCheckRolloutRunning(filePath) {
   if (!filePath || !existsSync(filePath)) return false;
   try {
     const st = statSync(filePath);
-    if (Date.now() - st.mtimeMs > 10 * 60 * 1000) return false;
-    const raw = readFileSync(filePath, 'utf-8');
-    const tail = raw.slice(-40000);
-    let open = false;
-    for (const line of tail.split('\n')) {
-      if (!line.includes('task_started') && !line.includes('task_complete') && !line.includes('turn_aborted')) continue;
-      try {
-        const j = JSON.parse(line);
-        if (j.type === 'event_msg' && j.payload?.type === 'task_started') open = true;
-        else if (j.type === 'event_msg' && (j.payload?.type === 'task_complete' || j.payload?.type === 'turn_aborted')) open = false;
-      } catch {}
+    const now = Date.now();
+    // If file hasn't been touched for >10 minutes, treat as not running
+    if (now - st.mtimeMs > 10 * 60 * 1000) {
+      rolloutRunningCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, open: false });
+      return false;
     }
+    const cached = rolloutRunningCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.open;
+    }
+
+    // Scan backwards from EOF in 256KB chunks until we find the latest task lifecycle event
+    const CHUNK = 256 * 1024;
+    let fd;
+    let open = false;
+    let found = false;
+    try {
+      fd = openSync(filePath, 'r');
+      let pos = st.size;
+      let carry = '';
+      while (pos > 0 && !found) {
+        const readLen = Math.min(CHUNK, pos);
+        pos -= readLen;
+        const buf = Buffer.allocUnsafe(readLen);
+        const bytesRead = readSync(fd, buf, 0, readLen, pos);
+        const text = buf.toString('utf-8', 0, bytesRead) + carry;
+        const lines = text.split('\n');
+        // Keep the first (possibly partial) line to prepend to the previous chunk, unless we hit BOF
+        carry = pos > 0 ? (lines.shift() || '') : '';
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const line = lines[i];
+          if (!line || (!line.includes('task_started') && !line.includes('task_complete') && !line.includes('turn_aborted'))) continue;
+          try {
+            const j = JSON.parse(line);
+            if (j.type === 'event_msg') {
+              const t = j.payload?.type;
+              if (t === 'task_started') { open = true; found = true; break; }
+              if (t === 'task_complete' || t === 'turn_aborted') { open = false; found = true; break; }
+            }
+          } catch {}
+        }
+      }
+      if (!found && carry && (carry.includes('task_started') || carry.includes('task_complete') || carry.includes('turn_aborted'))) {
+        try {
+          const j = JSON.parse(carry);
+          if (j.type === 'event_msg') {
+            if (j.payload?.type === 'task_started') open = true;
+            else if (j.payload?.type === 'task_complete' || j.payload?.type === 'turn_aborted') open = false;
+          }
+        } catch {}
+      }
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch {}
+      }
+    }
+
+    rolloutRunningCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, open });
     return open;
   } catch {
     return false;
@@ -430,10 +489,25 @@ function quickCheckRolloutRunning(filePath) {
 
 /* === Sessions Listing === */
 const recentCreatedThreads = new Map(); // id -> { id, title, cwd, model, effort, path, mtime }
+let lastSessionsSnapshot = [];
+let lastSessionsAt = 0;
 
 async function listSessions() {
-  const res = await codexClient.rpc('thread/list', { limit: 60 }, 10000);
-  const rows = res?.data || [];
+  let rows = [];
+  try {
+    const res = await codexClient.rpc('thread/list', { limit: 60 }, 10000);
+    rows = res?.data || [];
+    if (rows.length > 0) {
+      lastSessionsSnapshot = rows;
+      lastSessionsAt = Date.now();
+    }
+  } catch (err) {
+    if (lastSessionsSnapshot.length > 0 && Date.now() - lastSessionsAt < 60 * 1000) {
+      rows = lastSessionsSnapshot;
+    } else {
+      throw err;
+    }
+  }
   const out = [];
   const seenIds = new Set();
   for (const t of rows) {
@@ -702,6 +776,11 @@ app.get('/api/sessions/:id/messages', requireAuth, async (req, res) => {
     const filePath = meta?.path || threadPathCache.get(id) || '';
     const parsed = parseRolloutFile(filePath, id);
     const running = Boolean(meta?.running || activeTurns.has(id) || parsed.isRunningFromLog);
+    const allMessages = parsed.messages || [];
+    const reqLimit = Number.parseInt(String(req.query.limit || '200'), 10);
+    const maxItems = Number.isFinite(reqLimit) && reqLimit > 0 ? Math.min(reqLimit, 5000) : 200;
+    const totalCount = allMessages.length;
+    const messages = totalCount > maxItems ? allMessages.slice(-maxItems) : allMessages;
     res.json({
       ok: true,
       id,
@@ -711,7 +790,9 @@ app.get('/api/sessions/:id/messages', requireAuth, async (req, res) => {
       activeBgTasks: [],
       queue: getSessionQueue(id),
       meta,
-      messages: parsed.messages
+      totalCount,
+      hasMore: totalCount > messages.length,
+      messages
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -735,8 +816,29 @@ app.post('/api/sessions/:id/send', requireAuth, async (req, res) => {
       saveQueueState();
       return res.json({ ok: true, queued: true, item, queue: getSessionQueue(id) });
     }
-    await sendTurnToCodex(id, text);
-    res.json({ ok: true, queued: false, queue: getSessionQueue(id) });
+    try {
+      await sendTurnToCodex(id, text);
+      res.json({ ok: true, queued: false, queue: getSessionQueue(id) });
+    } catch (sendErr) {
+      const msg = String(sendErr?.message || '');
+      if (/already has an active or pending turn|already has an active response/i.test(msg)) {
+        const item = { id: randomBytes(6).toString('hex'), text, createdAt: Date.now() };
+        if (!messageQueues.has(id)) messageQueues.set(id, []);
+        messageQueues.get(id).push(item);
+        queueIdleStreak.set(id, 0);
+        queueCooldownUntil.set(id, Date.now() + 3000);
+        saveQueueState();
+        return res.json({ ok: true, queued: true, item, queue: getSessionQueue(id) });
+      }
+      if (/already has (an active|a live local) writer/i.test(msg)) {
+        loadedThreads.delete(id);
+        return res.status(409).json({
+          ok: false,
+          error: '该会话正被电脑端 Codex 窗口占用写入锁（active writer）。请在电脑端切换出/关闭该会话后再发，或直接在手机端新建会话。'
+        });
+      }
+      throw sendErr;
+    }
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -1190,6 +1292,13 @@ app.post('/api/notify/test', requireAuth, async (req, res) => {
 });
 
 app.use('/', requireAuth, express.static(join(__dirname, 'public')));
+
+app.use((err, req, res, next) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(err?.status || 500).json({ ok: false, error: err?.message || '服务器内部错误' });
+  }
+  next(err);
+});
 
 http.createServer(app).listen(PORT, HOST, () => {
   console.log(`🚀 Codex Pocket running on ${HOST}:${PORT} (binary: ${CODEX_BIN})`);

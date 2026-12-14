@@ -206,6 +206,46 @@
   }
   .tool-pre:last-child { margin-bottom: 0; }
   .empty { text-align: center; color: var(--muted); margin-top: 48px; font-size: 14px; }
+  @keyframes codexPulseSkel { 0%, 100% { opacity: 0.45; } 50% { opacity: 0.9; } }
+  @keyframes codexSpinSimple { to { transform: rotate(360deg); } }
+  .sess-loading {
+    display: flex; flex-direction: column; gap: 12px; padding: 18px 4px;
+    animation: codexPulseSkel 1.4s ease-in-out infinite;
+  }
+  .sess-loading-head {
+    display: inline-flex; align-items: center; gap: 8px; align-self: center;
+    padding: 7px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+    color: var(--text-soft); background: var(--surface2); border: 1px solid var(--border);
+    max-width: 90%;
+  }
+  .sess-loading-head span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess-spinner {
+    width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0;
+    border: 2px solid var(--border-strong); border-top-color: var(--accent);
+    animation: codexSpinSimple 0.75s linear infinite;
+  }
+  .skel-bubble {
+    height: 44px; border-radius: 14px; background: var(--surface2); border: 1px solid var(--border);
+  }
+  .skel-bubble.right { width: 58%; align-self: flex-end; height: 38px; }
+  .skel-bubble.left { width: 84%; align-self: flex-start; height: 68px; }
+  .skel-bubble.left.short { width: 62%; height: 42px; }
+  .sess-error-box {
+    margin: 36px auto; padding: 18px 16px; max-width: 300px; text-align: center;
+    background: var(--surface); border: 1px solid var(--border-strong); border-radius: 14px;
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  .sess-error-msg { font-size: 13px; color: var(--muted); line-height: 1.5; }
+  .sess-retry-btn {
+    padding: 7px 16px; border-radius: 10px; border: 0; background: var(--accent); color: #fff;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .load-more-btn {
+    align-self: center; margin: 2px 0 6px; padding: 7px 16px; border-radius: 999px;
+    background: var(--surface2); border: 1px solid var(--border-strong); color: var(--text-soft);
+    font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .load-more-btn:active { transform: scale(0.97); }
 
   /* Live Running & Subagent Cards */
   .live-pill {
@@ -615,8 +655,9 @@
   .toast {
     position: fixed; top: calc(64px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
     background: rgba(30,41,59,0.96); border: 1px solid var(--border-strong); color: #fff;
-    padding: 8px 16px; border-radius: 999px; font-size: 13px; font-weight: 500; display: none; z-index: 70;
-    box-shadow: 0 10px 26px rgba(0,0,0,.45); white-space: nowrap;
+    padding: 10px 16px; border-radius: 14px; font-size: 13px; font-weight: 500; line-height: 1.45;
+    display: none; z-index: 95; max-width: min(92vw, 440px); width: max-content;
+    box-shadow: 0 10px 26px rgba(0,0,0,.45); white-space: normal; word-break: break-word; text-align: center;
   }
 
   /* === Swipe Session Switch Indicator === */
@@ -1015,7 +1056,7 @@
 
   <section id="queueBar">
     <div class="queue-head"><span class="ic"><i data-lucide="clock"></i></span><span id="queueTitle">待发送队列</span></div>
-    <div id="queueList" style="display:flex;flex-direction:column;gap:5px"></div>
+    <div id="queueList" style="display:flex;flex-direction:column;gap:5px;max-height:140px;overflow-y:auto"></div>
   </section>
 
   <div class="dock">
@@ -1253,6 +1294,11 @@ let currentQueue = [];
 let filterMode = 'all';
 let usageTab = 'session';
 let lastRenderedHash = '';
+let sessionSwitchSeq = 0;
+let sessionInitialized = false;
+let messagesAbortCtrl = null;
+let switchingMessages = false;
+let currentMsgLimit = 200;
 let availableModels = [];
 let selectedModelLabel = '';
 let permState = { preset: '', lockedWhileRunning: false, presets: [] };
@@ -1275,11 +1321,22 @@ function hydrateIcons(root) {
   }
 }
 
-function showToast(msg) {
+function showToast(msg, durationMs) {
   toastEl.textContent = msg;
   toastEl.style.display = 'block';
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => { toastEl.style.display = 'none'; }, 2600);
+  const ms = durationMs || (String(msg || '').length > 26 || /失败|错误|占用|异常/.test(String(msg || '')) ? 5000 : 2600);
+  showToast._t = setTimeout(() => { toastEl.style.display = 'none'; }, ms);
+}
+
+async function safeParseJson(res) {
+  if (res.status === 401) { location.href = './login'; throw new Error('登录已过期，请重新登录'); }
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`服务响应异常 (HTTP ${res.status})，请稍后重试`);
+  }
 }
 
 function escapeHtml(s) {
@@ -1392,12 +1449,14 @@ function syncSendButton() {
 }
 
 function renderQueueBar() {
-  if (!currentQueue.length) {
+  const list = Array.isArray(currentQueue) ? currentQueue.filter(x => x && typeof x.text === 'string') : [];
+  currentQueue = list;
+  if (!list.length) {
     queueBar.classList.remove('open');
     return;
   }
-  queueTitle.textContent = `待发送队列 (${currentQueue.length}) · 空闲后自动发送`;
-  queueListEl.innerHTML = currentQueue.map((item, idx) => `
+  queueTitle.textContent = `待发送队列 (${list.length}) · 空闲后自动发送`;
+  queueListEl.innerHTML = list.map((item, idx) => `
     <div class="queue-item">
       <span style="font-size:11px;color:#93c5fd;font-weight:700">#${idx + 1}</span>
       <span class="queue-text">${escapeHtml(item.text)}</span>
@@ -1408,7 +1467,7 @@ function renderQueueBar() {
     btn.onclick = async () => {
       try {
         const res = await fetch(`./api/sessions/${currentId}/queue/${btn.dataset.qid}`, { method: 'DELETE' });
-        const data = await res.json();
+        const data = await safeParseJson(res);
         if (data.ok) {
           currentQueue = data.queue || [];
           renderQueueBar();
@@ -1490,20 +1549,58 @@ function renderSessionList() {
   sessionListEl.innerHTML = parts.join('');
   sessionListEl.querySelectorAll('.sess-item').forEach(btn => {
     btn.onclick = () => {
-      currentId = btn.dataset.id;
-      localStorage.setItem('codex_last_session', currentId);
-      lastRenderedHash = '';
-      openCardKeys.clear();
       closeDrawer();
-      updateHeader();
-      fetchMessages(true);
-      fetchDocs();
-      fetchUsage();
-      fetchPermissions();
-      fetchGit();
+      switchToSession(btn.dataset.id, { fetchExtras: true });
     };
   });
   hydrateIcons();
+}
+
+function renderSessionLoading(title) {
+  const label = title ? `正在加载「${title.slice(0, 22)}」…` : '正在加载会话内容…';
+  messagesEl.innerHTML = `
+    <div class="sess-loading">
+      <div class="sess-loading-head">
+        <span class="sess-spinner"></span>
+        <span>${escapeHtml(label)}</span>
+      </div>
+      <div class="skel-bubble right"></div>
+      <div class="skel-bubble left"></div>
+      <div class="skel-bubble left short"></div>
+    </div>`;
+}
+
+function switchToSession(newId, opts = {}) {
+  if (!newId) return;
+  const changed = newId !== currentId;
+  sessionSwitchSeq += 1;
+  if (messagesAbortCtrl) {
+    try { messagesAbortCtrl.abort(); } catch {}
+    messagesAbortCtrl = null;
+  }
+  currentId = newId;
+  localStorage.setItem('codex_last_session', currentId);
+  lastRenderedHash = '';
+  currentMsgLimit = 200;
+  if (changed) {
+    currentQueue = [];
+    renderQueueBar();
+  }
+  openCardKeys.clear();
+  const s = sessions.find(x => x.id === currentId);
+  updateHeader();
+  renderSessionList();
+  if (typeof updateSessSwitchPill === 'function') updateSessSwitchPill();
+  renderSessionLoading(s?.title || '');
+  messagesEl.scrollTop = 0;
+  const p = fetchMessages(true, { isSwitch: true });
+  fetchDocs();
+  fetchGit();
+  if (opts.fetchExtras) {
+    fetchUsage();
+    fetchPermissions();
+  }
+  return p;
 }
 
 function updateHeader(runningOverride, subagentsOverride) {
@@ -1548,9 +1645,10 @@ async function fetchSessions() {
     runCountEl.textContent = String(runNum);
     runCountEl.style.display = runNum > 0 ? 'inline-flex' : 'none';
     filterRunBtn.textContent = `执行中 (${runNum})`;
-    if (!currentId || !sessions.some(s => s.id === currentId)) {
+    if (!currentId || (!sessionInitialized && !sessions.some(s => s.id === currentId))) {
       currentId = activeDesktopId && sessions.some(s => s.id === activeDesktopId) ? activeDesktopId : (sessions[0]?.id || null);
     }
+    if (currentId) sessionInitialized = true;
     renderSessionList();
     updateHeader();
   } catch {
@@ -1577,13 +1675,34 @@ function renderSingleStep(m, key) {
   </details>`;
 }
 
-async function fetchMessages(forceScroll = false) {
+async function fetchMessages(forceScroll = false, opts = {}) {
   if (!currentId) return;
+  const isSwitch = Boolean(opts?.isSwitch);
+  if (!isSwitch && switchingMessages) return;
+  const reqId = currentId;
+  const reqSeq = sessionSwitchSeq;
+  let ctrl = null;
+  let timer = null;
+  if (isSwitch) {
+    if (messagesAbortCtrl) { try { messagesAbortCtrl.abort(); } catch {} }
+    ctrl = new AbortController();
+    messagesAbortCtrl = ctrl;
+    switchingMessages = true;
+    timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 12000);
+  }
   try {
-    const res = await fetch(`./api/sessions/${currentId}/messages`, { cache: 'no-store' });
+    const res = await fetch(`./api/sessions/${reqId}/messages?limit=${currentMsgLimit}`, {
+      cache: 'no-store',
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    if (reqSeq !== sessionSwitchSeq || reqId !== currentId) return;
     if (res.status === 401) { location.href = './login'; return; }
     const data = await res.json();
-    if (!data.ok) return;
+    if (reqSeq !== sessionSwitchSeq || reqId !== currentId) return;
+    if (!data.ok) {
+      if (isSwitch) throw new Error(data.error || '加载失败');
+      return;
+    }
     currentMainRunning = Boolean(data.mainRunning);
     currentQueue = data.queue || [];
     renderQueueBar();
@@ -1592,11 +1711,14 @@ async function fetchMessages(forceScroll = false) {
     const list = data.messages || [];
     const subs = data.activeSubagents || [];
     const last = list[list.length - 1];
-    const hash = `${currentId}:${data.running}:${data.mainRunning}:${subs.map(s=>s.id).join(',')}:${list.length}:${last?.role}:${(last?.text || last?.output || '').slice(-40)}`;
+    const hash = `${reqId}:${currentMsgLimit}:${data.hasMore ? 1 : 0}:${data.running}:${data.mainRunning}:${subs.map(s=>s.id).join(',')}:${list.length}:${last?.role}:${(last?.text || last?.output || '').slice(-40)}`;
     if (hash === lastRenderedHash) return;
     lastRenderedHash = hash;
 
-    const nearBottom = forceScroll || (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 150);
+    const prevScrollTop = messagesEl.scrollTop;
+    const prevScrollHeight = messagesEl.scrollHeight;
+    const preserveAnchor = Boolean(opts?.preserveAnchor);
+    const nearBottom = !preserveAnchor && (forceScroll || (prevScrollHeight - prevScrollTop - messagesEl.clientHeight < 150));
     if (!list.length && !subs.length) {
       messagesEl.innerHTML = '<div class="empty">该会话暂无记录</div>';
       return;
@@ -1668,8 +1790,23 @@ async function fetchMessages(forceScroll = false) {
       htmlParts.push(`<div class="live-pill"><span class="dot pulse"></span>${ic('cpu')}<span>Codex 正在思考与执行...</span></div>`);
     }
 
+    const moreCount = Math.max(0, Number(data.totalCount || list.length) - list.length);
+    if (data.hasMore && moreCount > 0) {
+      htmlParts.unshift(`<button type="button" class="load-more-btn" id="loadMoreMsgsBtn">${ic('history')}<span>加载更早消息（还有 ${moreCount} 条）</span></button>`);
+    }
+
     messagesEl.innerHTML = htmlParts.join('');
     hydrateIcons();
+
+    const loadMoreBtn = document.getElementById('loadMoreMsgsBtn');
+    if (loadMoreBtn) {
+      loadMoreBtn.onclick = () => {
+        loadMoreBtn.disabled = true;
+        loadMoreBtn.textContent = '正在加载更早消息…';
+        currentMsgLimit += 240;
+        fetchMessages(false, { preserveAnchor: true });
+      };
+    }
 
     messagesEl.querySelectorAll('[data-sub-id]').forEach(btn => {
       btn.onclick = () => openSubagentViewer(btn.dataset.subId, btn.dataset.subTitle);
@@ -1734,8 +1871,32 @@ async function fetchMessages(forceScroll = false) {
       };
     });
 
-    if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-  } catch {}
+    if (nearBottom) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    } else if (preserveAnchor) {
+      const deltaH = messagesEl.scrollHeight - prevScrollHeight;
+      messagesEl.scrollTop = Math.max(0, prevScrollTop + deltaH);
+    } else {
+      messagesEl.scrollTop = prevScrollTop;
+    }
+  } catch (err) {
+    if (isSwitch && reqSeq === sessionSwitchSeq && reqId === currentId) {
+      const reason = err?.name === 'AbortError' ? '请求超时，请检查网络连接' : (err?.message || '网络波动，会话加载失败');
+      messagesEl.innerHTML = `
+        <div class="sess-error-box">
+          <div class="sess-error-msg">${escapeHtml(reason)}</div>
+          <button type="button" class="sess-retry-btn" id="retrySessLoadBtn">重新加载</button>
+        </div>`;
+      const retryBtn = document.getElementById('retrySessLoadBtn');
+      if (retryBtn) retryBtn.onclick = () => switchToSession(reqId);
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (isSwitch && messagesAbortCtrl === ctrl) {
+      messagesAbortCtrl = null;
+      switchingMessages = false;
+    }
+  }
 }
 
 /* Composer & Quick Chips */
@@ -1831,7 +1992,7 @@ async function sendMessage() {
     const res = await fetch(`./api/sessions/${currentId}/send`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text })
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     if (!data.ok) throw new Error(data.error || '发送失败');
     inputEl.value = '';
     inputEl.style.height = '36px';
@@ -2236,17 +2397,8 @@ async function fetchApprovals() {
           const sid = btn.dataset.sid || pending.sessionId;
           if (sid) {
             btn.disabled = true;
-            currentId = sid;
-            localStorage.setItem('codex_last_session', currentId);
-            lastRenderedHash = '';
             lastApprovalKey = '';
-            openCardKeys.clear();
-            updateHeader();
-            renderSessionList();
-            if (typeof updateSessSwitchPill === 'function') updateSessSwitchPill();
-            await fetchMessages(true);
-            fetchDocs();
-            fetchGit();
+            await switchToSession(sid);
             setTimeout(fetchApprovals, 600);
             showToast('已切换到该会话');
           }
@@ -2850,16 +3002,7 @@ function switchSessionByOffset(delta) {
   const nextIdx = (idx + delta + list.length) % list.length;
   const next = list[nextIdx];
   if (!next || next.id === currentId) return;
-  currentId = next.id;
-  localStorage.setItem('codex_last_session', currentId);
-  lastRenderedHash = '';
-  openCardKeys.clear();
-  updateHeader();
-  renderSessionList();
-  updateSessSwitchPill();
-  fetchMessages(true);
-  fetchDocs();
-  fetchGit();
+  switchToSession(next.id);
   showToast(`已切换${mode} (${nextIdx + 1}/${list.length})：${next.title.slice(0, 18)}`);
 }
 
