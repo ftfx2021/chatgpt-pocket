@@ -1,0 +1,14 @@
+{
+  "name": "codex-pocket",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "lucide": "^0.511.0",
+    "marked": "^15.0.7"
+  }
+}

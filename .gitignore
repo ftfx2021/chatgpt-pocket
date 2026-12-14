@@ -1,0 +1,7 @@
+node_modules/
+config.json
+logs/
+uploads/
+queue-state.json
+.DS_Store
+*.log
