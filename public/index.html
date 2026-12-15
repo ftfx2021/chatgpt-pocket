@@ -641,6 +641,12 @@
   .u-lbl { font-size: 11px; color: var(--muted); margin-top: 3px; }
 
   .doc-item { display: flex; align-items: center; gap: 11px; }
+  .doc-dl-btn {
+    flex-shrink: 0; width: 34px; height: 34px; border-radius: 9px;
+    background: var(--surface2); border: 1px solid var(--border); color: var(--text-soft);
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .doc-dl-btn:active { transform: scale(0.95); }
   .doc-info { flex: 1; min-width: 0; }
   .doc-name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .doc-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
@@ -1224,6 +1230,7 @@
       <button class="icon-btn" id="closeViewer" style="height:36px" type="button"><span class="ic"><i data-lucide="arrow-left"></i></span><span>返回</span></button>
       <div class="viewer-title" id="viewerTitle">文档</div>
       <button class="icon-btn" id="toggleRawBtn" style="height:36px;display:none" type="button">源码</button>
+      <button class="icon-btn" id="downloadDocBtn" style="height:36px;display:none" type="button"><span class="ic"><i data-lucide="download"></i></span><span>下载</span></button>
       <button class="icon-btn" id="copyDocBtn" style="height:36px" type="button"><span class="ic"><i data-lucide="copy"></i></span><span>复制</span></button>
     </div>
     <div id="viewerBody" class="msg-assistant" style="border:0;border-radius:0;background:var(--bg)"></div>
@@ -2297,22 +2304,45 @@ function renderDocList() {
     docListEl.innerHTML = '<div class="empty" style="margin:24px 0">当前会话暂无生成的文档或文件</div>';
     return;
   }
-  docListEl.innerHTML = sessionDocs.map(d => `<button type="button" class="doc-item" data-path="${escapeHtml(d.path)}">
+  docListEl.innerHTML = sessionDocs.map(d => `<div class="doc-item" data-path="${escapeHtml(d.path)}" role="button" tabindex="0">
     <span style="font-size:18px;color:#93c5fd">${ic(docIconName(d.kind))}</span>
     <div class="doc-info">
       <div class="doc-name">${escapeHtml(d.name)}</div>
       <div class="doc-sub">${d.isScratch ? 'scratch' : 'Artifact'} · ${fmtSize(d.size)} · ${fmtTime(d.mtime)}</div>
     </div>
-  </button>`).join('');
+    <button type="button" class="doc-dl-btn" data-dl-path="${escapeHtml(d.path)}" data-dl-name="${escapeHtml(d.name)}" aria-label="下载附件" title="下载附件">${ic('download')}</button>
+  </div>`).join('');
   hydrateIcons();
-  docListEl.querySelectorAll('.doc-item').forEach(btn => {
-    btn.onclick = () => { closeDocSheet(); openDocumentViewer(btn.dataset.path); };
+  docListEl.querySelectorAll('.doc-item').forEach(row => {
+    row.onclick = () => { closeDocSheet(); openDocumentViewer(row.dataset.path); };
+  });
+  docListEl.querySelectorAll('.doc-dl-btn').forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      triggerFileDownload(btn.dataset.dlPath, btn.dataset.dlName);
+    };
   });
 }
+
+const downloadDocBtn = document.getElementById('downloadDocBtn');
+function triggerFileDownload(filePath, fileName) {
+  if (!filePath) return;
+  const a = document.createElement('a');
+  a.href = `./api/file/raw?path=${encodeURIComponent(filePath)}&download=1`;
+  if (fileName) a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast('开始下载：' + (fileName || '附件'));
+}
+downloadDocBtn.onclick = () => {
+  if (activeDocData?.path) triggerFileDownload(activeDocData.path, activeDocData.name);
+};
 
 function renderViewerContent() {
   if (!activeDocData) return;
   const d = activeDocData;
+  downloadDocBtn.style.display = d.path ? 'inline-flex' : 'none';
   if (d.kind === 'image') {
     toggleRawBtn.style.display = 'none'; copyDocBtn.style.display = 'none';
     viewerBody.innerHTML = `<img class="doc-img" src="./api/file/raw?path=${encodeURIComponent(d.path)}" alt="${escapeHtml(d.name)}" />`;
@@ -2320,7 +2350,7 @@ function renderViewerContent() {
   }
   if (d.kind === 'binary') {
     toggleRawBtn.style.display = 'none'; copyDocBtn.style.display = 'none';
-    viewerBody.innerHTML = `<div class="empty">二进制文件（${fmtSize(d.size)}）<br><br><a href="./api/file/raw?path=${encodeURIComponent(d.path)}" download="${escapeHtml(d.name)}">点击下载原文件</a></div>`;
+    viewerBody.innerHTML = `<div class="empty">二进制文件（${fmtSize(d.size)}）<br><br><a href="./api/file/raw?path=${encodeURIComponent(d.path)}&download=1" download="${escapeHtml(d.name)}">点击下载原文件</a></div>`;
     return;
   }
   copyDocBtn.style.display = 'inline-flex';
@@ -2354,6 +2384,7 @@ copyDocBtn.onclick = async () => {
 
 async function openDocumentViewer(filePath) {
   if (!filePath) return;
+  downloadDocBtn.style.display = 'none';
   viewerTitle.textContent = '加载中...';
   viewerBody.innerHTML = '<div class="empty">正在读取文件...</div>';
   docViewer.classList.add('open');
