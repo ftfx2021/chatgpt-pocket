@@ -1272,26 +1272,56 @@ app.get('/api/sessions/:id/docs', requireAuth, (req, res) => {
   res.json({ ok: true, docs: docs.slice(0, 30) });
 });
 
-app.get('/api/file/raw', requireAuth, (req, res) => {
-  const filePath = typeof req.query.path === 'string' ? resolve(req.query.path) : '';
-  if (!filePath || !existsSync(filePath) || !statSync(filePath).isFile()) {
-    return res.status(404).send('Not found');
+const BLOCKED_PATH_RE = /(\/\.ssh\/|\/\.gnupg\/|\/\.aws\/|\/\.kube\/|\/\.env(\.|$)|\.pem$|\.key$|\/config\.json$)/i;
+
+function resolveAllowedLocalFile(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return null;
+  let cleaned = rawPath.trim().replace(/#L\d+(-L?\d+)?$/i, '');
+  if (cleaned.startsWith('file://')) {
+    try {
+      cleaned = fileURLToPath(cleaned);
+    } catch {
+      cleaned = decodeURIComponent(cleaned.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, ''));
+      if (process.platform !== 'win32' && !cleaned.startsWith('/')) cleaned = '/' + cleaned;
+    }
+  } else {
+    try { cleaned = decodeURIComponent(cleaned); } catch {}
+    if (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(cleaned)) {
+      cleaned = cleaned.slice(1);
+    }
   }
-  const rel = relative(os.homedir(), filePath);
-  if (rel.startsWith('..') || isAbsolute(rel)) return res.status(403).send('Forbidden');
-  res.sendFile(filePath);
+  cleaned = cleaned.replace(/(?<=[^\\/:]):\d+(?::\d+)?$/, '');
+
+  const abs = resolve(cleaned);
+  const normalized = abs.replace(/\\/g, '/');
+  if (BLOCKED_PATH_RE.test(normalized)) return { forbidden: true };
+
+  if (process.platform === 'win32') {
+    if (!/^[A-Za-z]:\//.test(normalized)) return { forbidden: true };
+    if (/^[A-Za-z]:\/(Windows|Program Files|Program Files \(x86\)|ProgramData)\//i.test(normalized)) return { forbidden: true };
+  } else {
+    const rel = relative(resolve(os.homedir()), abs);
+    if (rel.startsWith('..') || isAbsolute(rel)) return { forbidden: true };
+  }
+
+  if (!existsSync(abs)) return null;
+  const st = statSync(abs);
+  if (!st.isFile()) return null;
+  return { abs, st };
+}
+
+app.get('/api/file/raw', requireAuth, (req, res) => {
+  const checked = resolveAllowedLocalFile(req.query.path);
+  if (!checked) return res.status(404).send('Not found');
+  if (checked.forbidden) return res.status(403).send('Forbidden');
+  res.sendFile(checked.abs, { dotfiles: 'allow' });
 });
 
 app.get('/api/file', requireAuth, (req, res) => {
-  const filePath = typeof req.query.path === 'string' ? resolve(req.query.path) : '';
-  if (!filePath || !existsSync(filePath) || !statSync(filePath).isFile()) {
-    return res.status(404).json({ ok: false, error: '文件不存在' });
-  }
-  const rel = relative(os.homedir(), filePath);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
-    return res.status(403).json({ ok: false, error: '路径超出允许范围' });
-  }
-  const st = statSync(filePath);
+  const checked = resolveAllowedLocalFile(req.query.path);
+  if (!checked) return res.status(404).json({ ok: false, error: '文件不存在' });
+  if (checked.forbidden) return res.status(403).json({ ok: false, error: '路径超出允许范围' });
+  const { abs: filePath, st } = checked;
   const kind = detectFileKind(filePath);
   if (kind === 'image' || kind === 'binary') {
     return res.json({ ok: true, name: basename(filePath), path: filePath, size: st.size, kind, truncated: false, content: '' });

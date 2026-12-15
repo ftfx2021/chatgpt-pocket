@@ -1365,15 +1365,25 @@ function renderMarkdown(md) {
   const tmp = document.createElement('div');
   tmp.innerHTML = rawHtml;
   tmp.querySelectorAll('script, iframe, style').forEach(el => el.remove());
+  const isLocalPath = s => /^(file:\/\/|\/?[A-Za-z]:[\\/]|\/(Users|home|tmp|var)\/)/i.test(String(s || '').trim());
   tmp.querySelectorAll('a').forEach(a => {
-    const href = a.getAttribute('href') || '';
-    if (href.startsWith('file://')) {
+    const href = (a.getAttribute('href') || '').trim();
+    if (isLocalPath(href)) {
       a.setAttribute('href', '#');
       a.setAttribute('data-file-path', href);
       a.classList.add('file-link');
     } else {
       a.target = '_blank';
       a.rel = 'noopener';
+    }
+  });
+  tmp.querySelectorAll('img').forEach(img => {
+    const src = (img.getAttribute('src') || '').trim();
+    if (isLocalPath(src)) {
+      img.setAttribute('src', `./api/file/raw?path=${encodeURIComponent(src)}`);
+      img.setAttribute('data-file-path', src);
+      img.classList.add('doc-img', 'file-link');
+      img.style.cssText = 'max-width:100%;height:auto;border-radius:10px;display:block;margin:8px 0;cursor:zoom-in;';
     }
   });
   tmp.querySelectorAll('pre').forEach(pre => {
@@ -1821,7 +1831,7 @@ async function fetchMessages(forceScroll = false, opts = {}) {
         else openCardKeys.delete(el.dataset.key);
       });
     });
-    messagesEl.querySelectorAll('a.file-link[data-file-path]').forEach(a => {
+    messagesEl.querySelectorAll('.file-link[data-file-path]').forEach(a => {
       a.onclick = e => { e.preventDefault(); openDocumentViewer(a.getAttribute('data-file-path')); };
     });
     async function copyTextSafe(text) {
@@ -2322,7 +2332,7 @@ function renderViewerContent() {
     } else {
       viewerBody.innerHTML = renderMarkdown(d.content);
       hydrateIcons();
-      viewerBody.querySelectorAll('a.file-link[data-file-path]').forEach(a => { a.onclick = e => { e.preventDefault(); openDocumentViewer(a.getAttribute('data-file-path')); }; });
+      viewerBody.querySelectorAll('.file-link[data-file-path]').forEach(a => { a.onclick = e => { e.preventDefault(); openDocumentViewer(a.getAttribute('data-file-path')); }; });
       viewerBody.querySelectorAll('.copy-btn').forEach(btn => {
         btn.onclick = async () => {
           const code = btn.closest('.code-wrap')?.querySelector('pre')?.textContent || '';
