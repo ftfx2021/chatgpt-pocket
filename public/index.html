@@ -2325,15 +2325,27 @@ function renderDocList() {
 }
 
 const downloadDocBtn = document.getElementById('downloadDocBtn');
-function triggerFileDownload(filePath, fileName) {
+async function triggerFileDownload(filePath, fileName) {
   if (!filePath) return;
-  const a = document.createElement('a');
-  a.href = `./api/file/raw?path=${encodeURIComponent(filePath)}&download=1`;
-  if (fileName) a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  showToast('开始下载：' + (fileName || '附件'));
+  const url = `./api/file/raw?path=${encodeURIComponent(filePath)}&download=1`;
+  const isStandaloneIos = Boolean(window.navigator.standalone);
+  if (isStandaloneIos && typeof navigator.share === 'function' && typeof File === 'function') {
+    showToast('正在准备下载：' + (fileName || '附件'));
+    try {
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const file = new File([blob], fileName || 'attachment', { type: blob.type || 'application/octet-stream' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: fileName || '附件' });
+        return;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+    }
+  }
+  showToast('正在拉起下载：' + (fileName || '附件'));
+  window.location.assign(url);
 }
 downloadDocBtn.onclick = () => {
   if (activeDocData?.path) triggerFileDownload(activeDocData.path, activeDocData.name);
